@@ -10,6 +10,11 @@
 // oder in diese Richtung aus dem Bild verschwindest. Danach zählt die Rückkehr in die Mittelzone.
 // Gemessen wird vom ersten Pfeil bis zur Rückkehr nach dem fünften Hütchen.
 //
+// Die Mittelzone für die Rückkehr bezieht sich auf die Startposition des Durchgangs (start0), nicht auf die
+// Kalibrierung: Rutscht der Standpunkt im Lauf der Session etwas nach vorne oder ändert sich die Haltung
+// (Rumpflänge im Bild), passt die Zone trotzdem. Seitlich wird dx durch r geteilt (Perspektive: näher am
+// Gerät wirkt derselbe Meter größer).
+//
 // Ereignisse: state, target {target, leg, of}, leg {leg, target, ms}, result {...}, abort {reason}
 
 import { Ring, median, range } from './util.js';
@@ -34,9 +39,10 @@ export const SPIDER_DEFAULTS = {
   lostFrontR: 1.12, // oder nach vorne (zu nah am Gerät)
   lostMs: 250,
   wrongDx: 1.5, // so weit in die falsche Richtung = falsch gelaufen
-  centerDx: 1.0, // Mittelzone für die Rückkehr
-  centerLo: 0.8,
-  centerHi: 1.15, // nach vorne enger: r wächst schnell, 1,15 sind bei 6 m Abstand ca. 0,8 m
+  centerDx: 1.0, // Mittelzone für die Rückkehr, seitlich in Rumpflängen um die Startposition
+  centerLo: 0.8, // r / r0, relativ zur Startposition
+  centerHi: 1.2, // nach vorne: 1,2 sind bei 3 m Abstand ca. 0,5 m, bei 5 m ca. 0,8 m
+  centerFrames: 2, // so viele Bilder in Folge in der Zone (gegen Ausreißer)
   legTimeoutMs: 7000,
   lostRunMs: 5000,
   minLegMs: 600, // schneller ist kein echter Weg zum Hütchen und zurück
@@ -53,6 +59,7 @@ export class SpiderEngine {
     this.rand = rand;
     this.emit = onEvent;
     this.buf = new Ring(3000);
+    this.rbuf = new Ring(3000);
     this.state = 'idle';
     this.t = 0;
     this.clear();
@@ -71,6 +78,8 @@ export class SpiderEngine {
     this.reached = false;
     this.holdUntil = null;
     this.start0 = null;
+    this.inZone = 0;
+    this.closest = null;
   }
 
   setState(s) {
@@ -80,6 +89,7 @@ export class SpiderEngine {
 
   start() {
     this.buf.clear();
+    this.rbuf.clear();
     this.clear();
     this.setState('wait_center');
   }
@@ -107,13 +117,16 @@ export class SpiderEngine {
     if (this.state === 'hold') {
       if (t >= this.holdUntil) {
         this.buf.clear();
+        this.rbuf.clear();
         this.clear();
         this.setState('wait_center');
       }
       return;
     }
     const running = this.state === 'out' || this.state === 'back';
-    if (running && t - this.tLeg > p.legTimeoutMs) return this.abort(this.reached ? 'Nicht zurück in die Mitte' : 'Hütchen nicht erreicht');
+    if (running && t - this.tLeg > p.legTimeoutMs) {
+      return this.abort(this.reached ? 'Nicht zurück in die Mitte' : 'Hütchen nicht erreicht', this.diagnose());
+    }
     if (s == null) {
       this.lostSince ??= t;
       this.readySince = null;
@@ -125,6 +138,7 @@ export class SpiderEngine {
     this.lostSince = null;
     this.last = s;
     this.buf.push(t, s.dx);
+    this.rbuf.push(t, s.r);
     switch (this.state) {
       case 'wait_center':
         return this.onWait(t, s);
@@ -138,9 +152,14 @@ export class SpiderEngine {
         return;
       case 'out':
         return this.onOut(t, s);
-      case 'back':
-        if (Math.abs(s.dx) <= p.centerDx && s.r >= p.centerLo && s.r <= p.centerHi) this.onCenter(t);
+      case 'back': {
+        const z = this.zone(s);
+        this.track(z);
+        this.inZone = z.inside ? this.inZone + 1 : 0;
+        if (this.inZone === 1) this.tZone = t; // gezählt wird ab dem ersten Bild in der Zone
+        if (this.inZone >= p.centerFrames) this.onCenter(this.tZone);
         return;
+      }
       default:
     }
   }
@@ -155,7 +174,7 @@ export class SpiderEngine {
     this.readySince ??= t;
     if (t - this.readySince < p.stableMs) return;
     if (range(this.buf.since(t - p.stableMs).map((i) => i.v)) > p.stableRange) return;
-    this.start0 = { dx: median(this.buf.since(t - p.stableMs).map((i) => i.v)), r: s.r };
+    this.start0 = { dx: median(this.buf.since(t - p.stableMs).map((i) => i.v)), r: median(this.rbuf.since(t - p.stableMs).map((i) => i.v)) };
     this.planned = t + p.minDelayMs + this.rand() * (p.maxDelayMs - p.minDelayMs);
     this.setState('countdown');
   }
@@ -197,7 +216,48 @@ export class SpiderEngine {
 
   toBack() {
     this.reached = true;
+    this.inZone = 0;
+    this.closest = null;
     this.setState('back');
+  }
+
+  /**
+   * Lage zur Mittelzone, bezogen auf die Startposition.
+   * lat = seitlicher Abstand in Rumpflängen (perspektivisch korrigiert), rel = r / r0.
+   */
+  zone(s) {
+    const p = this.p;
+    const ref = this.start0 ?? { dx: 0, r: 1 };
+    const lat = s.dx / s.r - ref.dx / ref.r;
+    const rel = s.r / ref.r;
+    const inside = Math.abs(lat) <= p.centerDx && rel >= p.centerLo && rel <= p.centerHi;
+    return { lat, rel, inside };
+  }
+
+  /** Engste Annäherung an die Mittelzone auf dem Rückweg merken (für die Fehlersuche). */
+  track(z) {
+    const p = this.p;
+    // Überschreitung je Kriterium, in Einheiten der jeweiligen Grenze
+    const over = {
+      seitlich: Math.max(0, Math.abs(z.lat) - p.centerDx) / p.centerDx,
+      vorne: Math.max(0, z.rel - p.centerHi) / (p.centerHi - 1),
+      hinten: Math.max(0, p.centerLo - z.rel) / (1 - p.centerLo),
+    };
+    const score = Math.max(...Object.values(over));
+    if (!this.closest || score < this.closest.score) {
+      this.closest = { score: +score.toFixed(2), lat: +z.lat.toFixed(2), rel: +z.rel.toFixed(2), miss: Object.keys(over).filter((k) => over[k] > 0) };
+    }
+  }
+
+  diagnose() {
+    return {
+      target: this.target,
+      leg: this.leg + 1,
+      reached: this.reached,
+      start0: this.start0 && { dx: +this.start0.dx.toFixed(2), r: +this.start0.r.toFixed(2) },
+      closest: this.closest,
+      seen: this.last && { dx: +this.last.dx.toFixed(2), r: +this.last.r.toFixed(2) },
+    };
   }
 
   onCenter(t) {
@@ -224,8 +284,8 @@ export class SpiderEngine {
     this.hold(this.p.noticeMs);
   }
 
-  abort(reason) {
-    this.emit('abort', { reason });
+  abort(reason, detail = null) {
+    this.emit('abort', { reason, detail });
     this.hold(this.p.noticeMs);
   }
 

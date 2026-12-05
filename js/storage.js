@@ -9,12 +9,13 @@
 //   listSessions()       -> Einträge, älteste zuerst
 //   putStrength(row)     -> Krafttraining-Eintrag anlegen oder ersetzen (id = fester Schlüssel, siehe strength-plan.js)
 //   listStrength()       -> alle Krafttraining-Einträge
+//   putDebug(rec) / getDebug() -> letzte Debug-Aufnahme (nur eine, wird überschrieben)
 //   deleteTrial(id)      -> einzelne Zeit löschen (wird für den Cloud-Abgleich vorgemerkt)
 //   deleteAll()
 //   exportCSV()          -> String
 
 const DB_NAME = 'tennis-reaktion';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 const uid = () =>
   globalThis.crypto?.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -30,6 +31,8 @@ function openDb() {
       }
       // v2: Krafttraining, Einträge werden überschrieben (letzte Änderung gewinnt)
       if (!db.objectStoreNames.contains('strength')) db.createObjectStore('strength', { keyPath: 'id' });
+      // v3: Debug-Aufnahme der letzten Session (Video + Protokoll)
+      if (!db.objectStoreNames.contains('debug')) db.createObjectStore('debug', { keyPath: 'id' });
     };
     req.onsuccess = () => {
       // Neuere Version in einem anderen Tab/Fenster: Verbindung freigeben, sonst hängt dessen Upgrade
@@ -73,7 +76,7 @@ export class LocalStore {
   constructor() {
     this.name = 'local';
     this.dbp = null;
-    this.memory = { trials: [], sessions: [], strength: [] }; // Notnagel, falls IndexedDB nicht verfügbar ist
+    this.memory = { trials: [], sessions: [], strength: [], debug: [] }; // Notnagel, falls IndexedDB nicht verfügbar ist
     this.useMemory = false;
   }
 
@@ -138,6 +141,14 @@ export class LocalStore {
 
   listStrength() {
     return this.all('strength');
+  }
+
+  putDebug(rec) {
+    return this.put('debug', rec);
+  }
+
+  async getDebug() {
+    return (await this.all('debug')).find((r) => r.id === 'last') ?? null;
   }
 
   async deleteTrial(id) {

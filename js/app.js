@@ -13,6 +13,7 @@ import { SimTracker } from './sim-tracker.js';
 import * as audio from './audio.js';
 import { drawChart } from './chart.js';
 import { cloud } from './cloud.js';
+import { DebugRecorder, videoExt } from './debug-recorder.js';
 
 const $ = (s) => document.querySelector(s);
 const params = new URLSearchParams(location.search);
@@ -85,7 +86,52 @@ function refreshSettings() {
   });
   const c = loadCalibration();
   $('#cal-info').textContent = c ? 'Eine Kalibrierung ist gespeichert. Sie gilt nur, solange Gerät und Linien an derselben Stelle stehen.' : 'Noch keine gespeichert.';
+  refreshDebugInfo();
 }
+
+const KIND_LABEL = { shuffle: '5-10-5', spider: 'Spider-Drill', decoy: 'Reaktionsdrill', commands: 'Kommandos' };
+async function refreshDebugInfo() {
+  const rec = await store.getDebug().catch(() => null);
+  const n = rec?.log?.frames?.length ?? 0;
+  const dur = n ? rec.log.frames[n - 1][0] : 0;
+  const fails = (rec?.log?.events ?? []).filter(([, name, d]) => name === 'abort' || (name === 'result' && d && d.valid === false)).length;
+  $('#dbg-info').textContent = rec
+    ? `Letzte Aufnahme: ${KIND_LABEL[rec.kind] ?? rec.kind}, ${new Date(rec.created_at).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' })}, ${fmtDur(dur)}` +
+      `${rec.video ? `, Video ${(rec.video.size / 1e6).toFixed(1).replace('.', ',')} MB` : ', ohne Video'}, ${fails} Fehler.`
+    : 'Noch keine Aufnahme.';
+  $('#btn-dbg-export').disabled = !rec;
+}
+
+/** Dateien teilen (iOS: „In Dateien sichern“, AirDrop …) oder herunterladen. */
+async function shareOrDownload(files) {
+  try {
+    if (navigator.canShare?.({ files })) {
+      await navigator.share({ files, title: files[0].name });
+      return;
+    }
+  } catch (e) {
+    if (e?.name === 'AbortError') return;
+  }
+  for (const file of files) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file);
+    a.download = file.name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }
+}
+
+$('#btn-dbg-export').addEventListener('click', async () => {
+  const rec = await store.getDebug();
+  if (!rec) return;
+  const stamp = rec.created_at.slice(0, 16).replace(/[:T]/g, '-');
+  const base = `debug-${rec.kind}-${stamp}`;
+  const files = [new File([JSON.stringify(rec.log)], `${base}.json`, { type: 'application/json' })];
+  if (rec.video) files.push(new File([rec.video], `${base}.${videoExt(rec.video.type)}`, { type: rec.video.type }));
+  await shareOrDownload(files);
+});
 document.querySelectorAll('[data-key]').forEach((el) => {
   el.addEventListener('change', () => {
     const key = el.dataset.key;
@@ -205,6 +251,10 @@ class Session {
     }
     this.fitFrame();
     $('#loading').hidden = true;
+    if (settings.debugRecord) {
+      this.dbg = new DebugRecorder({ kind: this.kind, stream: this.tracker.stream ?? (SIM ? $('#overlay').captureStream?.(30) : null), settings: { ...settings } });
+      this.dbg.start();
+    }
     this.askCalibration();
   }
 
@@ -294,6 +344,8 @@ class Session {
     if (this.phase !== 'calibrate') return;
     this.cal = cal;
     this.phase = 'run';
+    this.dbg?.setCal(cal);
+    this.dbg?.event(performance.now(), 'phase', { phase: 'run', fresh });
     if (fresh) saveCalibration(cal);
     this.applyCamera(true);
     $('#cal-meter').hidden = true;
@@ -351,6 +403,14 @@ class Session {
         onEvent: (n, d) => this.onCommandEvent(n, d),
       });
     }
+    if (this.dbg) {
+      // Alle Engine-Ereignisse mitschreiben (Zeit = Kamerabild, das sie ausgelöst hat)
+      const emit = this.eng.emit;
+      this.eng.emit = (n, d) => {
+        this.dbg?.event(this.eng.t ?? performance.now(), n, d);
+        emit(n, d);
+      };
+    }
   }
 
   startSet() {
@@ -401,9 +461,11 @@ class Session {
   onSample(t, s) {
     this.drawOverlay(s);
     if (this.phase === 'run') $('#track-dot').dataset.on = s ? '1' : '0';
+    const sample = this.phase === 'run' && this.eng && s ? this.toSample(s) : null;
+    this.dbg?.frame(t, s, sample, this.phase === 'run' ? this.eng : null, this.phase);
     if (this.phase === 'calibrate') this.stepCalibration(t, s);
     else if (this.phase === 'run' && this.eng) {
-      this.eng.update(t, s ? this.toSample(s) : null);
+      this.eng.update(t, sample);
     }
   }
 
@@ -703,9 +765,13 @@ class Session {
         return;
       case 'result':
         return this.onSpiderResult(d);
-      case 'abort':
+      case 'abort': {
         this.updateCount();
-        return this.notice(d.reason);
+        // Diagnose: woran die Rückkehr in die Mitte gescheitert ist
+        const miss = d.detail?.closest?.miss ?? [];
+        const sub = miss.length ? `Du warst zu weit ${miss.join(' und ')} (bezogen auf deine Startposition). Zurück in die Mitte.` : undefined;
+        return this.notice(d.reason, sub);
+      }
       default:
     }
   }
@@ -1022,11 +1088,24 @@ class Session {
     this.startSet();
   }
 
+  /** Debug-Aufnahme beenden und als „letzte Session“ speichern (ersetzt die vorige). */
+  async saveDebug() {
+    const dbg = this.dbg;
+    if (!dbg) return;
+    this.dbg = null;
+    try {
+      await store.putDebug(await dbg.finish());
+    } catch (e) {
+      console.warn('Debug-Aufnahme konnte nicht gespeichert werden', e);
+    }
+  }
+
   async end() {
     if (this.stopped) return;
     this.stopped = true;
     this.eng?.stop?.();
     await this.saveSession().catch(() => {});
+    await this.saveDebug();
     this.tracker?.stop();
     unlockScreen();
     try {

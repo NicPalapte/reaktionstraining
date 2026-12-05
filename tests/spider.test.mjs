@@ -33,7 +33,7 @@ function runSpider({ seed = 1, random = true, n = 1, pick = (x) => x, reactS = 0
         const tr = traj;
         const inZone = (x) => {
           const q = tr.sample(x);
-          return Math.abs(q.dx) <= eng.p.centerDx && q.r >= eng.p.centerLo && q.r <= eng.p.centerHi;
+          return Math.abs(q.dx / q.r) <= eng.p.centerDx && q.r >= eng.p.centerLo && q.r <= eng.p.centerHi;
         };
         let x = tr.truth.centerS;
         while (x > 0 && inZone(x)) x -= 0.001;
@@ -89,4 +89,44 @@ test('Spider: Losrennen vor dem ersten Pfeil ist ein Fehlstart', () => {
   for (let k = 0; k < 20; k++, t += 33) eng.update(t, { dx: -k * 0.2, r: 1 });
   assert.ok(ev.some(([n, d]) => n === 'abort' && d.reason === 'Fehlstart'));
   assert.ok(!ev.some(([n]) => n === 'target'));
+});
+
+test('Spider: Startposition weiter vorne als bei der Kalibrierung, Rückkehr wird trotzdem erkannt', () => {
+  // Standpunkt ist im Lauf der Session nach vorne gerutscht: r = 1,2 statt 1,0. Mit der festen Zone (r <= 1,15)
+  // wurde die Rückkehr nach vorne/schräg nie gezählt ("Nicht zurück in die Mitte").
+  const ev = [];
+  const eng = new SpiderEngine({ params: { random: false }, rand: lcg(7), onEvent: (n, d) => ev.push([n, d]) });
+  eng.start();
+  const R0 = 1.2;
+  let traj = null;
+  let tLeg = 0;
+  for (let t = 0; t < 60000 && !ev.some((e) => e[0] === 'result' || e[0] === 'abort'); t += 33) {
+    const s = traj ? traj.sample((t - tLeg) / 1000) : { dx: 0, r: 1, m: 0 };
+    const r = s.r * R0;
+    eng.update(t, r > 1.7 * R0 || Math.abs(s.m) > OUT_M ? null : { dx: s.dx * R0, r });
+    const last = ev.at(-1);
+    if (last?.[0] === 'target' && last[1].leg !== traj?.leg) {
+      tLeg = t;
+      traj = { ...spiderLegTrajectory({ target: last[1].target, camM: 4 }), leg: last[1].leg };
+    }
+  }
+  const res = ev.find((e) => e[0] === 'result');
+  assert.ok(res, JSON.stringify(ev.filter((e) => e[0] === 'abort')));
+  assert.equal(res[1].valid, true);
+  assert.equal(res[1].legs.length, 5);
+});
+
+test('Spider: Abbruch "Nicht zurück in die Mitte" liefert Diagnose', () => {
+  const ev = [];
+  const eng = new SpiderEngine({ params: { random: false }, rand: lcg(1), onEvent: (n, d) => ev.push([n, d]) });
+  eng.start();
+  let t = 0;
+  for (; eng.state !== 'out'; t += 33) eng.update(t, { dx: 0, r: 1 });
+  for (; eng.state === 'out'; t += 33) eng.update(t, { dx: -2.5, r: 1 }); // links erreicht
+  // bleibt zu weit vorne stehen
+  for (let k = 0; k < 300 && eng.state === 'back'; k++, t += 33) eng.update(t, { dx: 0, r: 1.4 });
+  const ab = ev.find((e) => e[0] === 'abort');
+  assert.equal(ab[1].reason, 'Nicht zurück in die Mitte');
+  assert.deepEqual(ab[1].detail.closest.miss, ['vorne']);
+  assert.equal(ab[1].detail.closest.rel, 1.4);
 });

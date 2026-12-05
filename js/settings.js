@@ -20,6 +20,7 @@ export const DEFAULT_SETTINGS = {
   splitGap: 0.7, // mittlere Pause zwischen Split und Pfeil (s)
   muted: false, // Stumm-Schalter oben rechts im Drill
   showCamera: false, // Kamerabild nach der Kalibrierung anzeigen
+  debugRecord: false, // ganze Session aufzeichnen (Video + Protokoll), nur lokal, zur Fehlersuche
   minDelay: 1.5,
   maxDelay: 3.5,
   cmdLeft: true,

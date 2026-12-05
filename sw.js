@@ -1,5 +1,5 @@
 // Service Worker: App-Dateien und Erkennungsmodell werden gecacht, danach läuft alles offline.
-const VERSION = 'v28';
+const VERSION = 'v29';
 const APP_CACHE = `app-${VERSION}`;
 const LIB_CACHE = 'libs-mediapipe-0.10.21';
 
@@ -19,6 +19,7 @@ const APP_FILES = [
   './js/command-engine.js',
   './js/couch-engine.js',
   './js/couch-ui.js',
+  './js/debug-recorder.js',
   './js/decoy-engine.js',
   './js/pose.js',
   './js/settings.js',
