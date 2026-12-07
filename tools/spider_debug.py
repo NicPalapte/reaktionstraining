@@ -5,6 +5,7 @@ Liest das Protokoll (JSON) und optional das Video und erzeugt:
   report.md            Kennzahlen je Durchgang und Weg, Ursache bei Fehlern
   timeline.png         ganze Session: seitliche Lage und Tiefe mit Mittelzone, Zustände, Ereignisse, Erkennungslücken
   fail_XX.png          Ausschnitt um jeden fehlgeschlagenen Durchgang
+                       (dritte Spur: Bücken-Merkmale hand/head mit Schwellen, gebückt laut Engine)
   annotated.mp4        (mit --video) Video mit eingeblendeten Werten, Zone und Draufsicht;
                        standardmäßig nur die fehlgeschlagenen Durchgänge, mit --full die ganze Session
 
@@ -36,7 +37,8 @@ STATE_COLORS = {
     "idle": "#ffffff",
     "calibrate": "#bb6bd9",
 }
-DEFAULT_PARAMS = {"centerDx": 1.0, "centerLo": 0.8, "centerHi": 1.2}
+DEFAULT_PARAMS = {"centerDx": 1.0, "centerLo": 0.8, "centerHi": 1.2, "bendHand": 0.3, "bendHead": 0.1}
+VIA_LABEL = {"depth": "Tiefe", "side": "seitlich", "lost": "aus dem Bild", "bend": "Bücken"}
 
 
 # ---------------------------------------------------------------- Daten
@@ -53,6 +55,9 @@ class Log:
     r: np.ndarray
     state: list
     zone: list
+    hand: np.ndarray
+    head: np.ndarray
+    bend: np.ndarray
     events: list
     params: dict
     ref_dx: np.ndarray = field(default=None)  # Startposition je Bild (aus "ref"-Ereignissen)
@@ -89,6 +94,9 @@ def load(path: Path) -> Log:
         r=col("r"),
         state=col("state", False),
         zone=col("zone", False),
+        hand=col("hand"),
+        head=col("head"),
+        bend=col("bend"),
         events=raw.get("events", []),
         params={**DEFAULT_PARAMS, **(raw.get("params") or {})},
     )
@@ -116,6 +124,7 @@ class Leg:
     t_center: float | None = None
     ms: int | None = None
     outcome: str = "offen"
+    via: str | None = None  # wie das Hütchen erkannt wurde: depth, side, lost, bend
 
 
 @dataclass
@@ -147,6 +156,8 @@ def segment_runs(log: Log) -> list[Run]:
             cur.legs.append(Leg(n=d.get("leg"), target=d.get("target"), t0=et))
         elif name == "state" and d.get("state") == "back" and cur.legs:
             cur.legs[-1].t_reached = et
+        elif name == "reached" and cur.legs:
+            cur.legs[-1].via = d.get("via")
         elif name == "leg" and cur.legs:
             leg = cur.legs[-1]
             leg.t_center, leg.ms, leg.outcome = et, d.get("ms"), "ok"
@@ -204,6 +215,20 @@ def closest_to_zone(log: Log, a: float, b: float) -> dict | None:
     return {"lat": float(lat[i]), "rel": float(rel[i]), "t": float(log.t[m][i]), "miss": miss}
 
 
+def bend_seen(log: Log, a: float, b: float) -> str:
+    """Wurde im Zeitraum Bücken erkannt? Dazu die stärksten Merkmale (Hand tiefste, Kopf tiefste Lage)."""
+    m = window(log, a, b)
+    if not m.any() or np.all(np.isnan(log.bend[m])) and np.all(np.isnan(log.hand[m])) and np.all(np.isnan(log.head[m])):
+        return "–"
+    yes = bool(np.nansum(log.bend[m]) > 0) if not np.all(np.isnan(log.bend[m])) else False
+    parts = []
+    if not np.all(np.isnan(log.hand[m])):
+        parts.append(f"hand max {np.nanmax(log.hand[m]):+.2f}")
+    if not np.all(np.isnan(log.head[m])):
+        parts.append(f"head min {np.nanmin(log.head[m]):+.2f}")
+    return ("ja" if yes else "nein") + (f" ({', '.join(parts)})" if parts else "")
+
+
 def fmt_s(ms) -> str:
     return "–" if ms is None or (isinstance(ms, float) and math.isnan(ms)) else f"{ms / 1000:.2f} s"
 
@@ -232,7 +257,10 @@ def report(log: Log, runs: list[Run]) -> str:
         if run.total_ms:
             head += f", {fmt_s(run.total_ms)}"
         lines += [head, "", f"Start bei {fmt_s(run.t0)} im Video, Startposition {ref}, erkannt {rate * 100:.0f} %, längste Lücke {fmt_s(gap)}", ""]
-        lines += ["| Weg | Hütchen | hin | zurück | gesamt | erkannt | Lücke | engste Annäherung an die Mitte | Ergebnis |", "|---|---|---|---|---|---|---|---|---|"]
+        lines += [
+            "| Weg | Hütchen | hin | erreicht über | gebückt | zurück | gesamt | erkannt | Lücke | engste Annäherung an die Mitte | Ergebnis |",
+            "|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
         for leg in run.legs:
             end = leg.t_center or run.t1 or log.t[-1]
             rate, gap = detection(log, leg.t0, end)
@@ -240,7 +268,11 @@ def report(log: Log, runs: list[Run]) -> str:
             back = None if leg.t_reached is None or leg.t_center is None else leg.t_center - leg.t_reached
             cl = closest_to_zone(log, leg.t_reached, end) if leg.t_reached is not None else None
             cl_s = "–" if not cl else f"lat {cl['lat']:+.2f}, r/r0 {cl['rel']:.2f}" + (f" → zu weit {' & '.join(cl['miss'])}" if cl["miss"] else " (in Zone)")
-            lines.append(f"| {leg.n} | {leg.target} | {fmt_s(hin)} | {fmt_s(back)} | {fmt_s(leg.ms)} | {rate * 100:.0f} % | {fmt_s(gap)} | {cl_s} | {leg.outcome} |")
+            bent = bend_seen(log, leg.t0, end)
+            via = VIA_LABEL.get(leg.via, leg.via or "–")
+            lines.append(
+                f"| {leg.n} | {leg.target} | {fmt_s(hin)} | {via} | {bent} | {fmt_s(back)} | {fmt_s(leg.ms)} | {rate * 100:.0f} % | {fmt_s(gap)} | {cl_s} | {leg.outcome} |"
+            )
         if run.detail:
             lines += ["", f"Diagnose der Engine: `{json.dumps(run.detail, ensure_ascii=False)}`"]
         lines.append("")
@@ -259,7 +291,7 @@ def plot_range(log: Log, runs: list[Run], a: float, b: float, path: Path, title:
     p = log.params
     m = window(log, a, b)
     ts = log.t[m] / 1000
-    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, sharex=True, figsize=(14, 7.5), gridspec_kw={"height_ratios": [3, 3, 0.6]})
+    fig, (ax1, ax2, axb, ax3) = plt.subplots(4, 1, sharex=True, figsize=(14, 9.5), gridspec_kw={"height_ratios": [3, 3, 1.8, 0.6]})
     fig.suptitle(title)
 
     ax1.axhspan(-p["centerDx"], p["centerDx"], color="#27ae60", alpha=0.15, label="Mittelzone")
@@ -277,9 +309,19 @@ def plot_range(log: Log, runs: list[Run], a: float, b: float, path: Path, title:
     ax2.set_ylabel("Tiefe r\n↑ näher am Gerät")
     ax2.legend(loc="upper right", fontsize=8)
 
+    # Bücken: Merkmale mit Schwellen, gebückt laut Engine hinterlegt
+    axb.plot(ts, log.hand[m], color="#9b51e0", lw=1.1, label="hand (Handgelenk unter Knie)")
+    axb.plot(ts, log.head[m], color="#f2994a", lw=1.1, label="head (Nase über Schultern)")
+    axb.axhline(p["bendHand"], color="#9b51e0", ls="--", lw=0.8, label=f"bendHand ≥ {p['bendHand']}")
+    axb.axhline(p["bendHead"], color="#f2994a", ls="--", lw=0.8, label=f"bendHead ≤ {p['bendHead']}")
+    bent = np.nan_to_num(log.bend[m]) > 0
+    axb.fill_between(ts, 0, 1, where=bent, transform=axb.get_xaxis_transform(), color="#9b51e0", alpha=0.18, step="mid", lw=0, label="gebückt")
+    axb.set_ylabel("Bücken\n[Rumpflängen]")
+    axb.legend(loc="upper right", fontsize=7, ncol=3)
+
     # Erkennungslücken grau hinterlegen
     lost = np.isnan(log.r[m])
-    for ax in (ax1, ax2):
+    for ax in (ax1, ax2, axb):
         ax.fill_between(ts, 0, 1, where=lost, transform=ax.get_xaxis_transform(), color="#bbb", alpha=0.35, step="mid", lw=0)
         ax.grid(alpha=0.25)
 
@@ -318,6 +360,11 @@ def plot_range(log: Log, runs: list[Run], a: float, b: float, path: Path, title:
             ax2.annotate(label, (x, 0.02), xycoords=("data", "axes fraction"), fontsize=8, color="#eb5757" if bad else "#1e7b45", rotation=90, va="bottom", ha="right")
         elif name == "ref":
             ax2.plot([x], [1.0], marker="v", color="k", ms=5)
+        elif name == "reached":
+            via = VIA_LABEL.get(d.get("via"), d.get("via") or "")
+            for ax in (ax1, ax2, axb):
+                ax.axvline(x, color="#9b51e0" if d.get("via") == "bend" else "#555", lw=0.8, ls=":")
+            ax2.annotate(f"erreicht: {via}", (x, 1), xycoords=("data", "axes fraction"), fontsize=7, rotation=90, va="top", ha="right")
     ax1.set_xlim(ts[0] if len(ts) else 0, ts[-1] if len(ts) else 1)
     fig.tight_layout()
     fig.savefig(path, dpi=130)
@@ -369,7 +416,7 @@ def annotate_video(log: Log, runs: list[Run], video: Path, out: Path, full: bool
         # Textfeld
         last_ev = [e for e in events if e[0] <= tv]
         target = next((e[2]["target"] for e in reversed(last_ev) if e[1] == "target"), "")
-        recent = [e for e in last_ev if tv - e[0] < 2500 and e[1] in ("abort", "result", "leg")]
+        recent = [e for e in last_ev if tv - e[0] < 2500 and e[1] in ("abort", "result", "leg", "reached")]
         zone = log.zone[i]
         lat, rel = log.lat[i], log.rel[i]
         txt = [
@@ -380,22 +427,25 @@ def annotate_video(log: Log, runs: list[Run], video: Path, out: Path, full: bool
             f"r/r0  {rel:.2f}" if seen else "r/r0  --",
             f"r roh {log.r[i]:.2f}" if seen else "NICHT ERKANNT",
             f"Zone  {'JA' if zone == 1 else 'nein' if zone == 0 else '-'}",
+            "GEBUECKT" if log.bend[i] == 1 else f"hand {log.hand[i]:+.2f} head {log.head[i]:+.2f}".replace("nan", "--"),
         ]
         for j, line in enumerate(txt):
-            col = (80, 80, 255) if line.startswith("NICHT") else (230, 230, 230)
+            col = (80, 80, 255) if line.startswith("NICHT") else (230, 100, 200) if line == "GEBUECKT" else (230, 230, 230)
             cv2.putText(canvas, line, (w + 12, 30 + 26 * j), cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 1, cv2.LINE_AA)
         for j, (_, name, d) in enumerate(recent[-2:]):
             d = d or {}
-            if name == "leg":
+            if name == "reached":
+                label = f"Huetchen: {VIA_LABEL.get(d.get('via'), d.get('via'))}".replace("ü", "ue")
+            elif name == "leg":
                 label = f"Mitte erreicht {d.get('ms', 0) / 1000:.2f} s"
             elif name == "result" and d.get("valid"):
                 label = f"Ergebnis {d.get('total_ms', 0) / 1000:.2f} s"
             else:
                 label = d.get("reason") or name
-            cv2.putText(canvas, label[:24], (w + 12, 230 + 24 * j), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 80, 255) if name == "abort" else (120, 220, 120), 1, cv2.LINE_AA)
+            cv2.putText(canvas, label[:24], (w + 12, 250 + 24 * j), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 80, 255) if name == "abort" else (120, 220, 120), 1, cv2.LINE_AA)
 
         # Draufsicht: x = lat, y = r/r0 (oben = näher am Gerät)
-        ox, oy = w + 20, 290
+        ox, oy = w + 20, 310
         size = max(80, min(panel - 40, h - oy - 10))
         sx = size / 8.0  # ±4 Rumpflängen
         sy = size / 1.4  # r/r0 0.6..2.0

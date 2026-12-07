@@ -130,3 +130,74 @@ test('Spider: Abbruch "Nicht zurück in die Mitte" liefert Diagnose', () => {
   assert.deepEqual(ab[1].detail.closest.miss, ['vorne']);
   assert.equal(ab[1].detail.closest.rel, 1.4);
 });
+
+// ----- Bücken als Indiz -----
+const BENT = { hand: 0.8, head: -0.2 };
+const UP = { hand: -1.0, head: 0.5 };
+
+/** Engine bis zum ersten Pfeil bringen (klassisch: erstes Ziel links; order überschreibbar). */
+function toFirstTarget(order) {
+  const ev = [];
+  const eng = new SpiderEngine({ params: { random: false }, rand: lcg(1), onEvent: (n, d) => ev.push([n, d]) });
+  if (order) eng.makeOrder = () => [...order];
+  eng.start();
+  let t = 0;
+  for (; eng.state !== 'out'; t += 33) eng.update(t, { dx: 0, r: 1, b: UP });
+  return { eng, ev, t };
+}
+
+test('Spider/Bücken: Hütchen links nah, nicht weit genug für sideDx, Bücken zählt als erreicht', () => {
+  const { eng, ev, t: t0 } = toFirstTarget();
+  let t = t0;
+  for (let k = 0; k < 15; k++, t += 33) eng.update(t, { dx: -1.2, r: 1, b: UP }); // nur 1,2 statt 2,0
+  assert.equal(eng.state, 'out');
+  for (let k = 0; k < 4; k++, t += 33) eng.update(t, { dx: -1.2, r: 0.9, b: BENT });
+  assert.equal(eng.state, 'back');
+  assert.equal(ev.find((e) => e[0] === 'reached')[1].via, 'bend');
+});
+
+test('Spider/Bücken: vorne, r erreicht frontR nicht, Bücken zählt; verkürzter Rumpf zählt nicht als Mitte', () => {
+  const { eng, ev, t: t0 } = toFirstTarget(['front', 'left', 'front-left', 'front-right', 'right']);
+  let t = t0;
+  for (let k = 0; k < 15; k++, t += 33) eng.update(t, { dx: 0, r: 1 + k * 0.018, b: UP }); // bis r = 1,25 (< frontR)
+  assert.equal(eng.state, 'out');
+  // gebückt: Rumpf im Bild kürzer, r fällt in die Mittelzone
+  for (let k = 0; k < 15; k++, t += 33) eng.update(t, { dx: 0, r: 1.0, b: BENT });
+  assert.equal(ev.find((e) => e[0] === 'reached')[1].via, 'bend');
+  assert.equal(eng.state, 'back', 'Mitte darf beim Bücken am Hütchen nicht zählen');
+  assert.ok(!ev.some((e) => e[0] === 'leg'));
+  // aufrichten (noch vorne), dann zurück in die Mitte
+  for (let k = 0; k < 5; k++, t += 33) eng.update(t, { dx: 0, r: 1.25, b: UP });
+  assert.equal(eng.state, 'back');
+  for (let k = 0; k < 5; k++, t += 33) eng.update(t, { dx: 0, r: 1.05, b: UP });
+  assert.equal(ev.filter((e) => e[0] === 'leg').length, 1);
+});
+
+test('Spider/Bücken: in der Mitte oder in die falsche Richtung zählt nicht', () => {
+  const { eng, ev, t: t0 } = toFirstTarget();
+  let t = t0 + 400;
+  for (let k = 0; k < 10; k++, t += 33) eng.update(t, { dx: 0, r: 1, b: BENT });
+  assert.equal(eng.state, 'out', 'Bücken am Start ist kein Hütchen');
+  for (let k = 0; k < 10; k++, t += 33) eng.update(t, { dx: 1.0, r: 1, b: BENT }); // rechts statt links
+  assert.equal(eng.state, 'out');
+  assert.ok(!ev.some((e) => e[0] === 'reached'));
+});
+
+test('Spider/Bücken: Hände auf den Knien in der Mitte blockieren höchstens bendBlockMs', () => {
+  const { eng, ev, t: t0 } = toFirstTarget();
+  let t = t0;
+  for (let k = 0; k < 10; k++, t += 33) eng.update(t, { dx: -2.5, r: 1, b: UP });
+  assert.equal(eng.state, 'back');
+  const tBack = t;
+  for (; eng.state === 'back' && t < tBack + 5000; t += 33) eng.update(t, { dx: 0, r: 0.95, b: BENT });
+  const leg = ev.find((e) => e[0] === 'leg');
+  assert.ok(leg, 'Mitte wird nach der Blockzeit trotzdem gezählt');
+  assert.ok(t - tBack >= eng.p.bendBlockMs && t - tBack < eng.p.bendBlockMs + 200);
+});
+
+test('Spider/Bücken: ohne Merkmale (b fehlt) verhält sich alles wie bisher', () => {
+  const { eng, t: t0 } = toFirstTarget();
+  let t = t0;
+  for (let k = 0; k < 15; k++, t += 33) eng.update(t, { dx: -1.2, r: 1 });
+  assert.equal(eng.state, 'out');
+});

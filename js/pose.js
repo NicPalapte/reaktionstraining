@@ -5,6 +5,9 @@
 //   x  = horizontale Rumpfmitte, 0..1, GESPIEGELT (rechts aus Sicht der Person = größer)
 //   s  = Rumpflänge (Schulter- bis Hüftmitte) in Pixeln
 //   pts = Punkte zum Zeichnen {x, y} (gespiegelt)
+//   b  = Merkmale fürs Bücken (Spider-Drill), jeweils in Rumpflängen, null wenn nicht sichtbar:
+//        hand = tiefstes Handgelenk unter dem Knie (> 0 = unterhalb, beim Bodenberühren deutlich > 0)
+//        head = Nase über der Schulterlinie (aufrecht ca. 0,5, gebückt um 0 oder negativ)
 
 const MP_VERSION = '0.10.21';
 const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
@@ -13,6 +16,7 @@ const REMOTE_MODEL =
 const LOCAL_MODEL = './models/pose_landmarker_lite.task';
 
 const VIS = 0.25;
+const VIS_LIMB = 0.5; // Hände, Knie, Nase: strenger, außerhalb des Bildes rät das Modell Positionen
 
 export class PoseTracker {
   constructor() {
@@ -137,7 +141,7 @@ export class PoseTracker {
     const x = 1 - avg(all, 'x'); // spiegeln: rechts der Person = größeres x
     const y = avg(all, 'y');
     const pts = [...all, lm[0] && (lm[0].visibility ?? 1) >= VIS ? lm[0] : null].filter(Boolean).map((p) => ({ x: 1 - p.x, y: p.y }));
-    return { x, y, s, vw, vh, pts };
+    return { x, y, s, vw, vh, pts, b: bendFeatures(lm, sy, s, vh) };
   }
 
   stop() {
@@ -150,6 +154,19 @@ export class PoseTracker {
     this.stream?.getTracks().forEach((t) => t.stop());
     if (this.video) this.video.srcObject = null;
   }
+}
+
+/** Merkmale fürs Bücken (siehe oben). sy = Schulterhöhe normiert, s = Rumpflänge in Pixeln. */
+export function bendFeatures(lm, sy, s, vh) {
+  if (!(s > 0)) return null;
+  const vis = (i) => (lm[i] && (lm[i].visibility ?? 1) >= VIS_LIMB && lm[i].y >= 0 && lm[i].y <= 1 ? lm[i] : null);
+  const wrists = [vis(15), vis(16)].filter(Boolean);
+  const knees = [vis(25), vis(26)].filter(Boolean);
+  const nose = vis(0);
+  const round = (v) => Math.round(v * 100) / 100;
+  const hand = wrists.length && knees.length ? round(((Math.max(...wrists.map((p) => p.y)) - knees.reduce((a, p) => a + p.y, 0) / knees.length) * vh) / s) : null;
+  const head = nose ? round(((sy - nose.y) * vh) / s) : null;
+  return { hand, head };
 }
 
 async function pickModel() {

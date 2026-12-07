@@ -15,7 +15,14 @@
 // (Rumpflänge im Bild), passt die Zone trotzdem. Seitlich wird dx durch r geteilt (Perspektive: näher am
 // Gerät wirkt derselbe Meter größer).
 //
-// Ereignisse: state, target {target, leg, of}, leg {leg, target, ms}, result {...}, abort {reason}
+// Bücken als Indiz (alle Hütchen): Wer sich am Hütchen bückt und den Boden berührt, ist dort. Die Pose liefert dazu
+// s.b = { hand, head } (siehe pose.js): hand = Handgelenk unter dem Knie, head = Nase über den Schultern, beides in
+// Rumpflängen. Gebückt zählt als "am Hütchen", wenn du dich schon ein Stück in die richtige Richtung bewegt hast.
+// Beim Bücken zum Gerät hin wird der Rumpf im Bild kürzer (r fällt), deshalb zählt die Mitte nicht, solange du am
+// Hütchen gebückt bist (höchstens bendBlockMs lang, damit Hände auf den Knien in der Mitte nichts blockieren).
+//
+// Ereignisse: state, target {target, leg, of}, reached {target, via, ms}, bend {on}, leg {leg, target, ms},
+//             result {...}, abort {reason, detail}
 
 import { Ring, median, range } from './util.js';
 
@@ -49,6 +56,14 @@ export const SPIDER_DEFAULTS = {
   resultHoldMs: 4000,
   restMs: 0, // Pause nach einem kompletten Durchgang
   noticeMs: 2500,
+  bendHand: 0.3, // Handgelenk so viele Rumpflängen unter dem Knie = gebückt
+  bendHead: 0.1, // oder Nase höchstens so viel über den Schultern
+  bendFrames: 3, // so viele Bilder in Folge
+  bendMinMs: 300, // frühestens so lange nach dem Pfeil
+  bendSide: 0.7, // seitlich schon so weit Richtung Hütchen (relativ zum Start, Rumpflängen)
+  bendFront: 1.08, // vorne schon so viel näher am Gerät (r / r0, höchster Wert des Wegs)
+  bendDiag: 0.4, // schräg: seitlich so weit, oder vorne wie bendFront
+  bendBlockMs: 1200, // so lange blockiert Bücken auf dem Rückweg die Mitte höchstens
 };
 
 const side = (target) => (target.includes('left') ? -1 : target.includes('right') ? 1 : 0);
@@ -80,6 +95,10 @@ export class SpiderEngine {
     this.start0 = null;
     this.inZone = 0;
     this.closest = null;
+    this.bendRun = 0;
+    this.bent = false;
+    this.legMax = { lat: 0, rel: 1 };
+    this.backBendT0 = null;
   }
 
   setState(s) {
@@ -127,10 +146,11 @@ export class SpiderEngine {
     if (running && t - this.tLeg > p.legTimeoutMs) {
       return this.abort(this.reached ? 'Nicht zurück in die Mitte' : 'Hütchen nicht erreicht', this.diagnose());
     }
+    this.updateBend(s);
     if (s == null) {
       this.lostSince ??= t;
       this.readySince = null;
-      if (this.state === 'out' && t - this.lostSince >= p.lostMs && this.lostToTarget()) this.toBack(t);
+      if (this.state === 'out' && t - this.lostSince >= p.lostMs && this.lostToTarget()) this.toBack(t, 'lost');
       if (running && t - this.lostSince > p.lostRunMs) this.abort('Person nicht mehr erkannt');
       else if (this.state === 'countdown' && t - this.lostSince > 1000) this.abort('Person nicht mehr erkannt');
       return;
@@ -153,6 +173,14 @@ export class SpiderEngine {
       case 'out':
         return this.onOut(t, s);
       case 'back': {
+        if (this.bendRun > 0) {
+          // (noch) am Hütchen gebückt, schon ab dem ersten Bild: r ist verkürzt, die Mitte zählt hier nicht
+          this.backBendT0 ??= t;
+          if (t - this.backBendT0 < p.bendBlockMs) {
+            this.inZone = 0;
+            return;
+          }
+        }
         const z = this.zone(s);
         this.track(z);
         this.inZone = z.inside ? this.inZone + 1 : 0;
@@ -182,6 +210,7 @@ export class SpiderEngine {
   nextLeg(t) {
     this.tLeg = t;
     this.reached = false;
+    this.legMax = { lat: 0, rel: 1 };
     const target = this.order[this.leg];
     this.setState('out');
     this.emit('target', { target, leg: this.leg + 1, of: this.order.length });
@@ -195,14 +224,38 @@ export class SpiderEngine {
     const p = this.p;
     const dir = side(this.target);
     const lat = s.dx * dir;
+    const z = this.zone(s);
+    this.legMax.lat = Math.max(this.legMax.lat, dir ? z.lat * dir : Math.abs(z.lat));
+    this.legMax.rel = Math.max(this.legMax.rel, z.rel);
     if (dir === 0) {
-      if (s.r >= p.frontR) return this.toBack(t);
+      if (s.r >= p.frontR) return this.toBack(t, 'depth');
       if (Math.abs(s.dx) >= p.sideDx + 0.5) return this.wrong();
     } else {
       if (lat <= -p.wrongDx) return this.wrong();
       const need = this.target.startsWith('front') ? p.diagDx : p.sideDx;
-      if (lat >= need) return this.toBack(t);
+      if (lat >= need) return this.toBack(t, 'side');
     }
+    if (this.bent && t - this.tLeg >= p.bendMinMs && this.bendPlausible()) return this.toBack(t, 'bend');
+  }
+
+  /** Gebückt? Hand deutlich unter dem Knie oder Kopf auf Schulterhöhe, einige Bilder in Folge. */
+  updateBend(s) {
+    const p = this.p;
+    const b = s?.b;
+    const raw = !!b && ((b.hand != null && b.hand >= p.bendHand) || (b.head != null && b.head <= p.bendHead));
+    this.bendRun = raw ? this.bendRun + 1 : 0;
+    const bent = this.bendRun >= p.bendFrames;
+    if (bent !== this.bent && (this.state === 'out' || this.state === 'back')) this.emit('bend', { on: bent });
+    this.bent = bent;
+  }
+
+  /** Bücken zählt nur, wenn du dich schon in Richtung des Hütchens bewegt hast (höchste Werte dieses Wegs). */
+  bendPlausible() {
+    const p = this.p;
+    const m = this.legMax;
+    if (this.target === 'front') return m.rel >= p.bendFront && m.lat < p.sideDx;
+    if (this.target.startsWith('front')) return m.lat >= p.bendDiag || (m.rel >= p.bendFront && m.lat >= 0);
+    return m.lat >= p.bendSide;
   }
 
   /** Aus dem Bild verschwunden: in Richtung des Hütchens? */
@@ -214,10 +267,12 @@ export class SpiderEngine {
     return s.dx * dir >= this.p.lostSideDx || (this.target.startsWith('front') && s.r >= this.p.lostFrontR && s.dx * dir >= 0);
   }
 
-  toBack() {
+  toBack(t, via) {
     this.reached = true;
     this.inZone = 0;
     this.closest = null;
+    this.backBendT0 = null;
+    this.emit('reached', { target: this.target, via, ms: Math.round(t - this.tLeg) });
     this.setState('back');
   }
 

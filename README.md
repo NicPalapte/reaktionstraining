@@ -82,6 +82,15 @@ Spider-Drill: Die Mittelzone für die Rückkehr gilt relativ zur Startposition d
 ein Standpunkt, der im Lauf der Session etwas nach vorne rutscht, nach Wegen nach vorne/schräg zu „Nicht zurück in
 die Mitte“, weil die feste Grenze r ≤ 1,15 bei 3 m Abstand nur ca. 40 cm Spielraum ließ.
 
+Bücken als Indiz (alle Hütchen): `pose.js` liefert zusätzlich `hand` (tiefstes Handgelenk unter dem Knie) und `head`
+(Nase über der Schulterlinie), beides in Rumpflängen. Gebückt heißt hand ≥ 0,3 oder head ≤ 0,1, drei Bilder in Folge.
+Das zählt als „Hütchen erreicht“, wenn du dich in diesem Weg schon ein Stück in die richtige Richtung bewegt hast
+(seitlich ≥ 0,7 Rumpflängen, vorne r/r0 ≥ 1,08, schräg eins von beiden), und frühestens 300 ms nach dem Pfeil.
+Beim Bücken zum Gerät hin wird der Rumpf im Bild kürzer und r fällt; damit das nicht als Rückkehr in die Mitte zählt,
+ist die Mitte gesperrt, solange du gebückt bist (höchstens 1,2 s, damit Hände auf den Knien in der Mitte nichts
+blockieren). Wie das Hütchen erkannt wurde (Tiefe, seitlich, aus dem Bild, Bücken), steht im Ereignis `reached` und
+im Report der Debug-Auswertung.
+
 ## Supabase später
 
 `supabase/schema.sql` enthält Tabellen und Row-Level-Security (jeder sieht nur seine Zeilen). Dazu kommen ein

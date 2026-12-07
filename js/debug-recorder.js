@@ -3,9 +3,10 @@
 // Export: Video + JSON, Auswertung mit tools/spider_debug.py.
 //
 // Protokoll (JSON):
-//   frames: [t, x, y, s, dx, r, state, zone]   t = ms seit Videostart; x, y, s = Rohwerte der Erkennung
+//   frames: [t, x, y, s, dx, r, state, zone, hand, head, bend]   t = ms seit Videostart; x, y, s = Rohwerte der Erkennung
 //           (x gespiegelt wie in pose.js)
 //           (null = niemand erkannt); dx, r = Eingabe der Engine; zone = 1/0 in der Mittelzone (nur Spider, sonst null)
+//           hand, head = Bücken-Merkmale aus pose.js; bend = 1/0 gebückt laut Engine (nur Spider)
 //   events: [t, name, data]                 alle Engine-Ereignisse, dazu "ref" (neue Startposition) und "phase"
 //   params, cal, settings, kind, video {mime, t0}
 
@@ -76,6 +77,9 @@ export class DebugRecorder {
       sample ? r3(sample.r) : null,
       eng?.state ?? phase ?? null,
       zone,
+      raw?.b?.hand ?? null,
+      raw?.b?.head ?? null,
+      eng && 'bent' in eng ? (eng.bent ? 1 : 0) : null,
     ]);
   }
 
@@ -109,7 +113,7 @@ export class DebugRecorder {
       cal: this.cal,
       settings: this.settings,
       video: video ? { mime: this.mime, bytes: video.size } : null,
-      frame_cols: ['t', 'x', 'y', 's', 'dx', 'r', 'state', 'zone'],
+      frame_cols: ['t', 'x', 'y', 's', 'dx', 'r', 'state', 'zone', 'hand', 'head', 'bend'],
       frames: this.frames,
       events: this.events,
     };

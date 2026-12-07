@@ -18,7 +18,7 @@ test('DebugRecorder: Protokoll pro Bild, Startposition als ref-Ereignis, ohne Vi
   assert.equal(rec.id, 'last');
   assert.equal(rec.video, null);
   const { log } = rec;
-  assert.deepEqual(log.frame_cols, ['t', 'x', 'y', 's', 'dx', 'r', 'state', 'zone']);
+  assert.deepEqual(log.frame_cols, ['t', 'x', 'y', 's', 'dx', 'r', 'state', 'zone', 'hand', 'head', 'bend']);
   assert.equal(log.frames.at(-1)[1], null, 'nicht erkannt -> null');
   assert.equal(log.params.centerHi, eng.p.centerHi);
   const ref = log.events.find((e) => e[1] === 'ref');
