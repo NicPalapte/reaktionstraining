@@ -33,7 +33,7 @@ function runSpider({ seed = 1, random = true, n = 1, pick = (x) => x, reactS = 0
         const tr = traj;
         const inZone = (x) => {
           const q = tr.sample(x);
-          return Math.abs(q.dx) <= eng.p.centerDx && q.r >= eng.p.centerLo && q.r <= eng.p.centerHi;
+          return Math.abs(q.dx / q.r) <= eng.p.centerDx && q.r >= eng.p.centerLo && q.r <= eng.p.centerHi;
         };
         let x = tr.truth.centerS;
         while (x > 0 && inZone(x)) x -= 0.001;
@@ -89,4 +89,115 @@ test('Spider: Losrennen vor dem ersten Pfeil ist ein Fehlstart', () => {
   for (let k = 0; k < 20; k++, t += 33) eng.update(t, { dx: -k * 0.2, r: 1 });
   assert.ok(ev.some(([n, d]) => n === 'abort' && d.reason === 'Fehlstart'));
   assert.ok(!ev.some(([n]) => n === 'target'));
+});
+
+test('Spider: Startposition weiter vorne als bei der Kalibrierung, Rückkehr wird trotzdem erkannt', () => {
+  // Standpunkt ist im Lauf der Session nach vorne gerutscht: r = 1,2 statt 1,0. Mit der festen Zone (r <= 1,15)
+  // wurde die Rückkehr nach vorne/schräg nie gezählt ("Nicht zurück in die Mitte").
+  const ev = [];
+  const eng = new SpiderEngine({ params: { random: false }, rand: lcg(7), onEvent: (n, d) => ev.push([n, d]) });
+  eng.start();
+  const R0 = 1.2;
+  let traj = null;
+  let tLeg = 0;
+  for (let t = 0; t < 60000 && !ev.some((e) => e[0] === 'result' || e[0] === 'abort'); t += 33) {
+    const s = traj ? traj.sample((t - tLeg) / 1000) : { dx: 0, r: 1, m: 0 };
+    const r = s.r * R0;
+    eng.update(t, r > 1.7 * R0 || Math.abs(s.m) > OUT_M ? null : { dx: s.dx * R0, r });
+    const last = ev.at(-1);
+    if (last?.[0] === 'target' && last[1].leg !== traj?.leg) {
+      tLeg = t;
+      traj = { ...spiderLegTrajectory({ target: last[1].target, camM: 4 }), leg: last[1].leg };
+    }
+  }
+  const res = ev.find((e) => e[0] === 'result');
+  assert.ok(res, JSON.stringify(ev.filter((e) => e[0] === 'abort')));
+  assert.equal(res[1].valid, true);
+  assert.equal(res[1].legs.length, 5);
+});
+
+test('Spider: Abbruch "Nicht zurück in die Mitte" liefert Diagnose', () => {
+  const ev = [];
+  const eng = new SpiderEngine({ params: { random: false }, rand: lcg(1), onEvent: (n, d) => ev.push([n, d]) });
+  eng.start();
+  let t = 0;
+  for (; eng.state !== 'out'; t += 33) eng.update(t, { dx: 0, r: 1 });
+  for (; eng.state === 'out'; t += 33) eng.update(t, { dx: -2.5, r: 1 }); // links erreicht
+  // bleibt zu weit vorne stehen
+  for (let k = 0; k < 300 && eng.state === 'back'; k++, t += 33) eng.update(t, { dx: 0, r: 1.4 });
+  const ab = ev.find((e) => e[0] === 'abort');
+  assert.equal(ab[1].reason, 'Nicht zurück in die Mitte');
+  assert.deepEqual(ab[1].detail.closest.miss, ['vorne']);
+  assert.equal(ab[1].detail.closest.rel, 1.4);
+});
+
+// ----- Bücken als Indiz -----
+const BENT = { hand: 0.8, head: -0.2 };
+const UP = { hand: -1.0, head: 0.5 };
+
+/** Engine bis zum ersten Pfeil bringen (klassisch: erstes Ziel links; order überschreibbar). */
+function toFirstTarget(order) {
+  const ev = [];
+  const eng = new SpiderEngine({ params: { random: false }, rand: lcg(1), onEvent: (n, d) => ev.push([n, d]) });
+  if (order) eng.makeOrder = () => [...order];
+  eng.start();
+  let t = 0;
+  for (; eng.state !== 'out'; t += 33) eng.update(t, { dx: 0, r: 1, b: UP });
+  return { eng, ev, t };
+}
+
+test('Spider/Bücken: Hütchen links nah, nicht weit genug für sideDx, Bücken zählt als erreicht', () => {
+  const { eng, ev, t: t0 } = toFirstTarget();
+  let t = t0;
+  for (let k = 0; k < 15; k++, t += 33) eng.update(t, { dx: -1.2, r: 1, b: UP }); // nur 1,2 statt 2,0
+  assert.equal(eng.state, 'out');
+  for (let k = 0; k < 4; k++, t += 33) eng.update(t, { dx: -1.2, r: 0.9, b: BENT });
+  assert.equal(eng.state, 'back');
+  assert.equal(ev.find((e) => e[0] === 'reached')[1].via, 'bend');
+});
+
+test('Spider/Bücken: vorne, r erreicht frontR nicht, Bücken zählt; verkürzter Rumpf zählt nicht als Mitte', () => {
+  const { eng, ev, t: t0 } = toFirstTarget(['front', 'left', 'front-left', 'front-right', 'right']);
+  let t = t0;
+  for (let k = 0; k < 15; k++, t += 33) eng.update(t, { dx: 0, r: 1 + k * 0.018, b: UP }); // bis r = 1,25 (< frontR)
+  assert.equal(eng.state, 'out');
+  // gebückt: Rumpf im Bild kürzer, r fällt in die Mittelzone
+  for (let k = 0; k < 15; k++, t += 33) eng.update(t, { dx: 0, r: 1.0, b: BENT });
+  assert.equal(ev.find((e) => e[0] === 'reached')[1].via, 'bend');
+  assert.equal(eng.state, 'back', 'Mitte darf beim Bücken am Hütchen nicht zählen');
+  assert.ok(!ev.some((e) => e[0] === 'leg'));
+  // aufrichten (noch vorne), dann zurück in die Mitte
+  for (let k = 0; k < 5; k++, t += 33) eng.update(t, { dx: 0, r: 1.25, b: UP });
+  assert.equal(eng.state, 'back');
+  for (let k = 0; k < 5; k++, t += 33) eng.update(t, { dx: 0, r: 1.05, b: UP });
+  assert.equal(ev.filter((e) => e[0] === 'leg').length, 1);
+});
+
+test('Spider/Bücken: in der Mitte oder in die falsche Richtung zählt nicht', () => {
+  const { eng, ev, t: t0 } = toFirstTarget();
+  let t = t0 + 400;
+  for (let k = 0; k < 10; k++, t += 33) eng.update(t, { dx: 0, r: 1, b: BENT });
+  assert.equal(eng.state, 'out', 'Bücken am Start ist kein Hütchen');
+  for (let k = 0; k < 10; k++, t += 33) eng.update(t, { dx: 1.0, r: 1, b: BENT }); // rechts statt links
+  assert.equal(eng.state, 'out');
+  assert.ok(!ev.some((e) => e[0] === 'reached'));
+});
+
+test('Spider/Bücken: Hände auf den Knien in der Mitte blockieren höchstens bendBlockMs', () => {
+  const { eng, ev, t: t0 } = toFirstTarget();
+  let t = t0;
+  for (let k = 0; k < 10; k++, t += 33) eng.update(t, { dx: -2.5, r: 1, b: UP });
+  assert.equal(eng.state, 'back');
+  const tBack = t;
+  for (; eng.state === 'back' && t < tBack + 5000; t += 33) eng.update(t, { dx: 0, r: 0.95, b: BENT });
+  const leg = ev.find((e) => e[0] === 'leg');
+  assert.ok(leg, 'Mitte wird nach der Blockzeit trotzdem gezählt');
+  assert.ok(t - tBack >= eng.p.bendBlockMs && t - tBack < eng.p.bendBlockMs + 200);
+});
+
+test('Spider/Bücken: ohne Merkmale (b fehlt) verhält sich alles wie bisher', () => {
+  const { eng, t: t0 } = toFirstTarget();
+  let t = t0;
+  for (let k = 0; k < 15; k++, t += 33) eng.update(t, { dx: -1.2, r: 1 });
+  assert.equal(eng.state, 'out');
 });

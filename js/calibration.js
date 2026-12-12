@@ -40,7 +40,7 @@ function warn(c, vh) {
   return null;
 }
 
-/** Pose-Probe -> Eingabe der Zustandsmaschinen (Rumpflängen von der Mitte, Abstandsverhältnis). */
+/** Pose-Probe -> Eingabe der Zustandsmaschinen (Rumpflängen von der Mitte, Abstandsverhältnis, Bücken-Merkmale). */
 export function makeSample(cal) {
-  return (s) => ({ dx: ((s.x - cal.x0) * s.vw) / cal.s0, r: s.s / cal.s0 });
+  return (s) => ({ dx: ((s.x - cal.x0) * s.vw) / cal.s0, r: s.s / cal.s0, b: s.b ?? null });
 }

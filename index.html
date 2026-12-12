@@ -300,6 +300,7 @@
     <label class="field"><span>Pause nach jedem Durchgang (s)</span><input type="number" min="0" max="300" step="15" inputmode="numeric" data-key="spiderRest"></label>
     <label class="field switch"><span>Reihenfolge zufällig</span><input type="checkbox" data-key="spiderRandom"></label>
     <p class="hint">Aus: klassisch links, vorne-links, vorne, vorne-rechts, rechts. Zufällig ist zusätzlich Reaktionstraining; die Zeiten sind dann nicht direkt mit klassisch vergleichbar.</p>
+    <p class="hint">Am Hütchen kurz den Boden berühren: Das Bücken erkennt die App als zusätzliches Zeichen, dass du dort warst, auch wenn das Hütchen nah an der Mitte steht.</p>
   </div>
 
   <div class="card form">
@@ -339,11 +340,20 @@
   </div>
 
   <div class="card form">
+    <h2>Debug-Aufnahme</h2>
+    <label class="field switch"><span>Session aufzeichnen</span><input type="checkbox" data-key="debugRecord"></label>
+    <p class="hint">Zeichnet die ganze Session auf (Kamerabild und die erkannten Werte pro Bild), damit sich Fehlerkennungen nachvollziehen lassen. Gespeichert wird nur die letzte Session, nur auf diesem Gerät. Ca. 5 MB pro Minute.</p>
+    <p class="hint" id="dbg-info">Noch keine Aufnahme.</p>
+    <button type="button" class="btn ghost" id="btn-dbg-export" disabled>Letzte Aufnahme exportieren</button>
+    <p class="hint">Exportiert Video und Protokoll (JSON). Auswertung mit Zonen und Kennzahlen: <code>tools/spider_debug.py</code>.</p>
+  </div>
+
+  <div class="card form">
     <h2>Kalibrierung</h2>
     <p class="hint" id="cal-info">Noch keine gespeichert.</p>
     <button type="button" class="btn ghost" id="btn-forget-cal">Gespeicherte Kalibrierung löschen</button>
   </div>
-  <p class="foot">Zeiten liegen auf diesem Gerät (und mit Konto zusätzlich in deinem Supabase-Projekt). Die Kamerabilder werden nie übertragen.</p>
+  <p class="foot">Zeiten liegen auf diesem Gerät (und mit Konto zusätzlich in deinem Supabase-Projekt). Die Kamerabilder werden nie übertragen; eine Debug-Aufnahme verlässt das Gerät nur, wenn du sie selbst exportierst.</p>
 </main>
 
 <!-- ======================= Couch-Spiel ======================= -->
